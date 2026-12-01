@@ -35,7 +35,10 @@ object Renderer {
     private const val MAX_NAME = 48
 
     private class Box(val x: Int, val y: Int, val width: Int)
-    private class Column(val title: String, val label: String, val jobs: List<JobResult>)
+    private class Column(val title: String, val label: String, val jobs: List<JobResult>) {
+        /** As on GitLab, jobs whose names differ only in a trailing index or matrix values share one card. */
+        val groups = jobs.groupBy { groupName(it.name) }.values.flatMap { if (it.size > 1) listOf(it) else it.map(::listOf) }
+    }
 
     fun render(result: PipelineResult, style: Style, showSkipped: Boolean, bridge: String = ""): String =
         page(graph(result, showSkipped), style, bridge)
@@ -50,16 +53,22 @@ object Renderer {
             jobs.filter { it.stage == stage }.sortedWith { a, b -> gitLabOrder(a.name, b.name) }
                 .takeIf { it.isNotEmpty() }?.let { Column(stage, "Stage $stage", it) }
         }
-        val rows = columns.maxOfOrNull { it.jobs.size } ?: 0
+        val rows = columns.maxOfOrNull { it.groups.size } ?: 0
         val laneHeight = HEADER + rows * ROW - (ROW - CARD) + LANE_PAD
         val boxes = HashMap<String, Box>()
+        val cardOf = HashMap<String, String>() // job name to the name on its card
+        val detailOf = HashMap<String, String>() // job name to the id of its details
+        val shownCards = ArrayList<Triple<String, JobResult, List<JobResult>>>() // id, card, its jobs
         val lanes = StringBuilder()
         val cards = StringBuilder()
         var x = PAD
         columns.forEachIndexed { column, lane ->
             val stage = lane.title
             val stageJobs = lane.jobs
-            val longest = stageJobs.maxOf { label(it).length + badge(it).let { badge -> if (badge.isEmpty()) 0 else badge.length + 2 } }
+            val shown = lane.groups.map { if (it.size == 1) it[0] else group(it) }
+            val longest = shown.withIndex().maxOf { (row, job) ->
+                label(job).length + (badge(job) + if (lane.groups[row].size > 1) " ▾" else "").let { if (it.isEmpty()) 0 else it.length + 2 }
+            }
             val content = maxOf(((stage.length + 6) * CHAR).toInt(), (longest * CHAR).toInt() + 44)
             val width = content + 2 * LANE_PAD
             val running = stageJobs.count { it.included }
@@ -67,10 +76,18 @@ object Renderer {
             lanes.append("""<text class="stage" x="${x + LANE_PAD + 2}" y="${PAD + 21}">${esc(stage)}</text>""")
             lanes.append("""<text class="count" x="${x + width - LANE_PAD - 2}" y="${PAD + 21}" text-anchor="end">$running/${stageJobs.size}</text>""")
             cards.append("""<g role="group" aria-label="${esc("${lane.label}: $running of ${stageJobs.size} jobs run")}">""")
-            stageJobs.forEachIndexed { row, job ->
-                val box = Box(x + LANE_PAD, PAD + HEADER + row * ROW, content).also { boxes[job.name] = it }
+            shown.forEachIndexed { row, job ->
+                val box = Box(x + LANE_PAD, PAD + HEADER + row * ROW, content)
+                val members = lane.groups[row]
+                val id = "j${shownCards.size}"
+                members.forEachIndexed { index, member ->
+                    boxes[member.name] = box
+                    cardOf[member.name] = job.name
+                    detailOf[member.name] = if (members.size == 1) id else "$id-$index"
+                }
                 // The tab stop starts on the top left card, the first one in reading order.
-                cards.append(card(job, "j${jobs.indexOf(job)}", box, column, row, focusable = column == 0 && row == 0))
+                cards.append(card(job, id, box, column, row, focusable = column == 0 && row == 0, open = members[0].name, menu = members.size > 1))
+                shownCards += Triple(id, job, members)
             }
             cards.append("</g>")
             x += width + GAP
@@ -78,12 +95,15 @@ object Renderer {
 
         val all = result.jobs.associateBy { it.name }
         val edges = StringBuilder()
+        val drawn = HashSet<Pair<String, String>>()
         for (job in jobs) {
             val to = boxes.getValue(job.name)
             // A job listed in both needs and dependencies gets one line, drawn as needs.
             val links = (job.needs.orEmpty().map { it.job to "needs" } + job.dependencies.map { it to "deps" }).distinctBy { it.first }
             for ((name, kind) in links) {
                 val from = boxes[name] ?: continue
+                // Lines between grouped jobs end at their group card, once per pair of cards.
+                if (from === to || !drawn.add(cardOf.getValue(name) to cardOf.getValue(job.name))) continue
                 val sx = from.x + from.width
                 val sy = from.y + CARD / 2
                 val ty = to.y + CARD / 2
@@ -96,7 +116,7 @@ object Renderer {
                     "M$sx,$sy C$bulge,$sy $bulge,$ty $tx,$ty"
                 }
                 val off = if (job.included && all.getValue(name).included) "" else " off"
-                edges.append("""<path class="edge $kind$off" data-from="${esc(name)}" data-to="${esc(job.name)}" d="$path"/>""")
+                edges.append("""<path class="edge $kind$off" data-from="${esc(cardOf.getValue(name))}" data-to="${esc(cardOf.getValue(job.name))}" d="$path"/>""")
             }
         }
 
@@ -126,7 +146,10 @@ object Renderer {
         html.append("""<p class="hint">Select a job to see why it runs or is skipped. With the keyboard: arrow keys move between jobs, """)
         html.append("""Enter opens the definition, Escape clears the selection.</p>""")
         val neededBy = result.jobs.flatMap { job -> job.needs.orEmpty().map { it.job to job.name } }.groupBy({ it.first }, { it.second })
-        jobs.forEachIndexed { index, job -> html.append(details(job, "j$index", all, boxes.keys, neededBy[job.name].orEmpty())) }
+        for ((id, job, members) in shownCards) {
+            if (members.size > 1) html.append(groupDetails(job, id)).append(menu(members, id, detailOf))
+            members.forEach { html.append(details(it, detailOf.getValue(it.name), all, cardOf, detailOf, neededBy[it.name].orEmpty())) }
+        }
         return html.append("</aside>").toString()
     }
 
@@ -171,22 +194,28 @@ object Renderer {
             """<body>$ICONS$body<div id="tip" aria-hidden="true"></div><script>$bridge</script><script>$SCRIPT</script></body></html>"""
     }
 
-    private fun card(job: JobResult, id: String, box: Box, column: Int, row: Int, focusable: Boolean): String {
+    /** [open] is the job whose definition the card opens; with [menu] the card opens the list of its group instead. */
+    private fun card(job: JobResult, id: String, box: Box, column: Int, row: Int, focusable: Boolean, open: String, menu: Boolean): String {
         val classes = listOfNotNull("job", kind(job), "off".takeIf { !job.included }).joinToString(" ")
         val spoken = (listOf(job.name, "stage ${job.stage}", "${status(job)}: ${job.reason}") + job.problems.map { "problem: $it" }).joinToString(", ")
         val tip = "${job.name}\n${status(job)} — ${job.reason}" + job.problems.joinToString("") { "\n⚠ $it" }
         return """<g class="$classes" id="$id" role="button" tabindex="${if (focusable) 0 else -1}" aria-pressed="false" """ +
-            """aria-label="${esc(spoken)}" data-name="${esc(job.name)}" data-col="$column" data-row="$row" data-tip="${esc(tip)}">""" +
+            """aria-label="${esc(spoken)}" data-name="${esc(job.name)}" data-col="$column" data-row="$row" data-tip="${esc(tip)}" data-open="${esc(open)}"""" +
+            (if (menu) """ aria-haspopup="menu" aria-expanded="false" aria-controls="m$id"""" else "") + ">" +
             """<rect class="ring" x="${box.x - 3}" y="${box.y - 3}" width="${box.width + 6}" height="${CARD + 6}" rx="10"/>""" +
             """<rect class="card" x="${box.x}" y="${box.y}" width="${box.width}" height="$CARD" rx="7"/>""" +
             """<use class="icon" href="#i-${kind(job)}" x="${box.x + 8}" y="${box.y + 7}" width="16" height="16"/>""" +
             """<text class="name" x="${box.x + 32}" y="${box.y + 20}">${esc(label(job))}</text>""" +
-            """<text class="badge" x="${box.x + box.width - 10}" y="${box.y + 20}" text-anchor="end">${esc(badge(job))}</text></g>"""
+            """<text class="badge" x="${box.x + box.width - 10}" y="${box.y + 20}" text-anchor="end">${esc(badge(job) + if (menu) " ▾" else "")}</text></g>"""
     }
 
-    private fun details(job: JobResult, id: String, all: Map<String, JobResult>, shown: Set<String>, neededBy: List<String>): String {
-        fun ref(name: String) =
-            if (name in shown) """<button type="button" class="ref" data-ref="${esc(name)}">${esc(name)}</button>"""
+    /** [cardOf] maps each shown job to the name on its card, [detailOf] to the id of its details. */
+    private fun details(
+        job: JobResult, id: String, all: Map<String, JobResult>, cardOf: Map<String, String>, detailOf: Map<String, String>, neededBy: List<String>,
+    ): String {
+        // Only a grouped job has details apart from its card: the reference names them.
+        fun ref(name: String) = if (name in cardOf) """<button type="button" class="ref" data-ref="${esc(cardOf.getValue(name))}"""" +
+            detailOf.getValue(name).let { if ('-' in it) """ data-detail="$it"""" else "" } + """>${esc(name)}</button>"""
             else """<span class="mono">${esc(name)}</span>"""
         fun state(name: String) = when {
             all[name] == null -> " (unknown)"
@@ -218,6 +247,28 @@ object Renderer {
             """<button type="button" class="goto" data-name="${esc(job.name)}">Go to definition</button></h2><dl>""" +
             rows.joinToString("") { (term, value) -> "<dt>$term</dt><dd>$value</dd>" } + "</dl></section>"
     }
+
+    /** The card of a job group: it takes the most important state of its jobs and counts them in its badge. */
+    private fun group(members: List<JobResult>): JobResult {
+        val lead = members.minBy { listOf("problem", "run", "manual", "delayed", "skipped").indexOf(kind(it)) }
+        val problems = members.flatMap { job -> job.problems.map { "${job.name}: $it" } }.toMutableList()
+        // The badge shows the size of the group as it does for parallel jobs.
+        return JobResult(groupName(lead.name), lead.stage, members.any { it.included }, lead.whenValue,
+            "${members.count { it.included }} of ${members.size} jobs run", null, emptyList(), problems, mapOf("parallel" to members.size))
+    }
+
+    private fun groupDetails(group: JobResult, id: String): String =
+        """<section class="detail" data-for="$id" hidden><h2>${icon(kind(group))}<span>${esc(group.name)}</span></h2><dl>""" +
+            "<dt>Group</dt><dd>${esc(group.reason)}. Pick a job in the list at the card to see its details.</dd>" +
+            "<dt>Stage</dt><dd>${esc(group.stage)}</dd></dl></section>"
+
+    /** GitLab's drop-down of a job group, shown at its card. */
+    private fun menu(members: List<JobResult>, id: String, detailOf: Map<String, String>): String =
+        """<div class="menu" id="m$id" data-for="$id" role="menu" hidden>""" + members.joinToString("") { job ->
+            """<button type="button" class="member ${kind(job)}${if (job.included) "" else " off"}" role="menuitem" tabindex="-1" """ +
+                """data-name="${esc(job.name)}" data-detail="${detailOf.getValue(job.name)}">${icon(kind(job))}""" +
+                """<span class="mono">${esc(job.name)}</span><span class="state">${esc(status(job))}</span></button>"""
+        } + "</div>"
 
     private fun summary(result: PipelineResult, zoomable: Boolean): String {
         val counts = result.jobs.groupingBy(::kind).eachCount()
@@ -347,6 +398,12 @@ object Renderer {
         .detail dt { color:var(--muted); }
         .detail dd .icon { margin-right:.4rem; vertical-align:-.2em; }
         .problems { margin:0; padding-left:1.1rem; }
+        .menu { position:fixed; z-index:2; display:flex; flex-direction:column; padding:.3rem; background:var(--card); border:1px solid var(--border); border-radius:7px; box-shadow:0 3px 10px rgba(0,0,0,.3); }
+        .menu[hidden] { display:none; }
+        .member { display:flex; align-items:center; gap:.5rem; padding:.2rem .5rem; border-color:transparent; text-align:left; }
+        .member .state { margin-left:auto; padding-left:1rem; color:var(--muted); }
+        .member.off .mono { color:var(--muted); }
+        .member.current { border-color:var(--accent); background:color-mix(in srgb, var(--accent) 16%, var(--card)); }
         button { min-height:1.85rem; font:inherit; color:var(--text); cursor:pointer; border:1px solid var(--border); border-radius:5px; background:var(--card); }
         button:hover { border-color:var(--accent); }
         button:focus-visible, summary:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
@@ -389,18 +446,51 @@ object Renderer {
           walk(job.dataset.name, 'to', 'from', new Set());
           above.append(...edges.filter(edge => edge.classList.contains('hl')));
         }
+        // Shows the details with this id, or the hint without one.
+        function show(id) {
+          document.querySelectorAll('.detail').forEach(detail => { detail.hidden = detail.dataset.for !== id; });
+          document.querySelectorAll('.member').forEach(member => member.classList.toggle('current', member.dataset.detail === id));
+          if (hint) hint.hidden = !!id;
+        }
+        let menu = null;
+        function closeMenu(refocus) {
+          if (!menu) return;
+          const card = document.getElementById(menu.dataset.for);
+          menu.hidden = true;
+          card.setAttribute('aria-expanded', 'false');
+          menu = null;
+          if (refocus) card.focus();
+        }
+        // Opens the list of a group card below it, or above it when there is no room. False for a single job.
+        function openMenu(job, focusFirst) {
+          const next = document.getElementById('m' + job.id);
+          if (!next) return false;
+          if (menu !== next) {
+            closeMenu();
+            menu = next;
+            menu.hidden = false;
+            job.setAttribute('aria-expanded', 'true');
+            const box = job.querySelector('.card').getBoundingClientRect();
+            menu.style.minWidth = box.width + 'px';
+            menu.style.left = Math.max(4, Math.min(box.left, innerWidth - menu.offsetWidth - 8)) + 'px';
+            const below = box.bottom + 4 + menu.offsetHeight < innerHeight;
+            menu.style.top = (below ? box.bottom + 4 : Math.max(4, box.top - menu.offsetHeight - 4)) + 'px';
+          }
+          if (focusFirst) menu.querySelector('.member').focus();
+          return true;
+        }
         function select(job) {
           if (selected) { selected.classList.remove('selected'); selected.setAttribute('aria-pressed', 'false'); }
+          if (job !== selected) closeMenu();
           selected = job;
           if (job) { job.classList.add('selected'); job.setAttribute('aria-pressed', 'true'); }
-          document.querySelectorAll('.detail').forEach(detail => { detail.hidden = !job || detail.dataset.for !== job.id; });
-          if (hint) hint.hidden = !!job;
+          show(job ? job.id : null);
           highlight(job);
           state.selected = job ? job.dataset.name : null;
           save();
         }
         function tabStop(job) { jobs.forEach(other => other.setAttribute('tabindex', other === job ? '0' : '-1')); }
-        function open(name) { if (window.openJob) window.openJob(name); }
+        function open(job) { if (window.openJob) window.openJob(job.dataset.open); }
         function move(job, columns, rows) {
           const column = jobs.filter(other => +other.dataset.col === +job.dataset.col + columns);
           const target = column[Math.max(0, Math.min(+job.dataset.row + rows, column.length - 1))];
@@ -421,16 +511,19 @@ object Renderer {
         const steps = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1], Home: [0, -999], End: [0, 999] };
         for (const job of jobs) {
           job.addEventListener('focus', () => { tabStop(job); select(job); });
-          job.addEventListener('click', () => select(job));
-          job.addEventListener('dblclick', () => open(job.dataset.name));
+          job.addEventListener('click', () => {
+            if (menu && menu.dataset.for === job.id) closeMenu(); else { select(job); openMenu(job, false); }
+          });
+          job.addEventListener('dblclick', () => open(job));
           job.addEventListener('keydown', event => {
             if (steps[event.key]) move(job, ...steps[event.key]);
-            else if (event.key === 'Enter') open(job.dataset.name);
+            else if (event.key === 'Enter') { select(job); if (!openMenu(job, true)) open(job); }
+            else if (event.key === ' ') { select(job); openMenu(job, true); }
             else if (event.key === 'Escape') select(null);
             else if (event.key === '+' || event.key === '=') zoom(0.1);
             else if (event.key === '-') zoom(-0.1);
             else if (event.key === '0') zoom('fit');
-            else if (event.key !== ' ') return;
+            else return;
             event.preventDefault();
           });
           job.addEventListener('mouseenter', () => { highlight(job); tip.textContent = job.dataset.tip; tip.style.display = 'block'; });
@@ -441,8 +534,31 @@ object Renderer {
           });
           job.addEventListener('mouseleave', () => { highlight(selected); tip.style.display = 'none'; });
         }
-        document.querySelectorAll('.ref').forEach(button => button.addEventListener('click', () => byName.get(button.dataset.ref).focus()));
-        document.querySelectorAll('.goto').forEach(button => button.addEventListener('click', () => open(button.dataset.name)));
+        // A reference to a grouped job selects its group and shows that job.
+        document.querySelectorAll('.ref').forEach(button => button.addEventListener('click', () => {
+          const card = byName.get(button.dataset.ref);
+          card.focus();
+          if (button.dataset.detail && openMenu(card, false)) show(button.dataset.detail);
+        }));
+        document.querySelectorAll('.menu').forEach(list => {
+          const items = [...list.querySelectorAll('.member')];
+          items.forEach((item, index) => {
+            item.addEventListener('click', () => show(item.dataset.detail));
+            item.addEventListener('dblclick', () => window.openJob && window.openJob(item.dataset.name));
+            item.addEventListener('keydown', event => {
+              const step = { ArrowDown: 1, ArrowUp: -1, Home: -999, End: 999 }[event.key];
+              if (step) items[Math.max(0, Math.min(index + step, items.length - 1))].focus();
+              else if (event.key === 'Escape') closeMenu(true);
+              else if (event.key === 'Tab') { closeMenu(true); return; }
+              else return;
+              event.preventDefault();
+            });
+          });
+        });
+        document.addEventListener('click', event => {
+          if (menu && !event.target.closest('.menu, .job, .ref')) closeMenu();
+        });
+        document.querySelectorAll('.goto').forEach(button => button.addEventListener('click', () => window.openJob && window.openJob(button.dataset.name)));
         document.querySelectorAll('[data-zoom]').forEach(button =>
           button.addEventListener('click', () => zoom(button.dataset.zoom === 'fit' ? 'fit' : +button.dataset.zoom)));
         addEventListener('resize', () => zoom());
@@ -450,6 +566,8 @@ object Renderer {
         document.body.classList.toggle('no-open', !window.openJob);
         if (scroller) {
           scroller.addEventListener('click', event => { if (!event.target.closest('.job')) select(null); });
+          scroller.addEventListener('scroll', () => closeMenu());
+          addEventListener('resize', () => closeMenu());
           // Restored without focusing: the reload happens while the user types in the editor.
           if (byName.has(state.selected)) { select(byName.get(state.selected)); tabStop(selected); }
           scroller.scrollTo(state.x || 0, state.y || 0);
@@ -457,6 +575,12 @@ object Renderer {
         }
     """.trimIndent()
 }
+
+/**
+ * The name GitLab groups a job under: without a trailing `1/3`, `1:3`, `1 3` or matrix values like `: [a, b]`.
+ * The pattern is GitLab's own (CommitStatus#group_name).
+ */
+fun groupName(name: String): String = name.replace(Regex("""(?:[\s:]+(?:\[.*]|\d+[\s:/\\]+\d+)){1,3}\s*$"""), "").trim()
 
 /** GitLab's order of job names: text by character, numbers by value, so `test 2` comes before `test 10`. */
 fun gitLabOrder(a: String, b: String): Int {

@@ -71,6 +71,34 @@ class RendererTest {
         assertEquals(0, gitLabOrder("same 1", "same 1"))
     }
 
+    @Test
+    fun `jobs that differ only by an index or matrix values share a card, as on GitLab`() {
+        assertEquals(listOf("build ruby", "slash", "colon", "space", "deploy", "job 1", "lint", "a 1/2 b"),
+            listOf("build ruby 1/3", "slash 1/3", "colon 1:3", "space 0 3", "deploy: [eu, prod]", "job 1", "lint", "a 1/2 b").map(::groupName))
+        val html = Renderer.graph(pipeline($$"""
+            stages: [test, deploy]
+            "test 1/2": { stage: test, script: x }
+            "test 2/2": { stage: test, rules: [{ if: $NEVER }], script: x }
+            "test 3/3": { stage: deploy, needs: ["test 1/2", "test 2/2"], script: x }
+            lint: { stage: test, script: x }
+            "deploy: [eu]": { stage: deploy, needs: ["test 1/2"], script: x }
+            "deploy: [us]": { stage: deploy, needs: ["test 1/2", lint], script: x }
+        """).run(), showSkipped = true)
+        assertEquals(listOf("lint", "test", "deploy", "test 3/3"), cards(html).sortedWith(compareBy({ it.column }, { it.row })).map { it.name })
+        assertEquals(listOf("", "×2 ▾", "×2 ▾", ""), texts("badge", html))
+        // one line per pair of cards, between the group cards
+        assertEquals(setOf("test -> deploy (needs)", "lint -> deploy (needs)", "test -> test 3/3 (needs)"), edges(html))
+        assertTrue("1 of 2 jobs run" in detail("test", html))
+        assertTrue("""data-name="test" data-col="0" data-row="1" data-tip="""" in html && """data-open="test 1/2" aria-haspopup="menu"""" in html)
+        // the card opens a list of its jobs, and each job keeps its own details
+        val menu = Regex("""<div class="menu" id="mj1" data-for="j1" role="menu" hidden>(.*?)</div>""").find(html)!!.groupValues[1]
+        assertEquals(listOf("test 1/2" to "j1-0", "test 2/2" to "j1-1"),
+            Regex("""role="menuitem" tabindex="-1" data-name="([^"]*)" data-detail="([^"]*)"""").findAll(menu).map { it.groupValues[1] to it.groupValues[2] }.toList())
+        assertTrue("""<section class="detail" data-for="j1-1" hidden>""" in html && "Skipped" in menu)
+        // references to a grouped job lead to its group card and its details
+        assertTrue("""data-ref="deploy" data-detail="j2-1">deploy: [us]</button>""" in detail("lint", html))
+    }
+
     /** GitLab's "Group jobs by: Job dependencies". */
     @Test
     fun `grouped by dependencies a job sits right of everything it waits for`() {
