@@ -10,6 +10,7 @@ import com.intellij.openapi.editor.colors.EditorColorsManager
 import com.intellij.openapi.editor.event.DocumentEvent
 import com.intellij.openapi.editor.event.DocumentListener
 import com.intellij.openapi.fileEditor.FileDocumentManager
+import com.intellij.openapi.ide.CopyPasteManager
 import com.intellij.openapi.fileEditor.FileEditor
 import com.intellij.openapi.fileEditor.FileEditorPolicy
 import com.intellij.openapi.fileEditor.FileEditorProvider
@@ -42,8 +43,15 @@ import com.intellij.util.ui.UIUtil
 import com.intellij.util.ui.WrapLayout
 import java.awt.BorderLayout
 import java.awt.FlowLayout
+import java.awt.Image
+import java.awt.datatransfer.DataFlavor
+import java.awt.datatransfer.Transferable
+import java.awt.datatransfer.UnsupportedFlavorException
+import java.io.ByteArrayInputStream
 import java.beans.PropertyChangeListener
+import java.util.Base64
 import java.util.concurrent.Callable
+import javax.imageio.ImageIO
 import javax.swing.JComponent
 import javax.swing.JPanel
 
@@ -87,6 +95,7 @@ private class PipelinePreview(private val project: Project, private val file: Vi
         if (JBCefApp.isSupported()) JBCefBrowser() else null
     }
     private val openJob = browser?.let { JBCefJSQuery.create(it as JBCefBrowserBase) }
+    private val copyImage = browser?.let { JBCefJSQuery.create(it as JBCefBrowserBase) }
     private val alarm = Alarm(Alarm.ThreadToUse.SWING_THREAD, this)
     private val updateKey = Any() // the platform wants an object used for nothing else to drop superseded updates
     private val panel = JPanel(BorderLayout())
@@ -138,6 +147,14 @@ private class PipelinePreview(private val project: Project, private val file: Vi
         source.addActionListener { scheduleUpdate() }
         grouping.addActionListener { scheduleUpdate() }
         for (box in listOf(changesMatch, showSkipped)) box.addActionListener { scheduleUpdate() }
+        copyImage?.let { query ->
+            Disposer.register(this, query)
+            query.addHandler { dataUrl ->
+                val image = ImageIO.read(ByteArrayInputStream(Base64.getDecoder().decode(dataUrl.substringAfter(','))))
+                ApplicationManager.getApplication().invokeLater { CopyPasteManager.getInstance().setContents(ImageTransferable(image)) }
+                null
+            }
+        }
         FileDocumentManager.getInstance().getDocument(file)?.addDocumentListener(object : DocumentListener {
             override fun documentChanged(event: DocumentEvent) = scheduleUpdate()
         }, this)
@@ -203,7 +220,8 @@ private class PipelinePreview(private val project: Project, private val file: Vi
                 val style = Renderer.Style(
                     !JBColor.isBright(), font.size, font.family, EditorColorsManager.getInstance().globalScheme.editorFontName,
                 )
-                val bridge = openJob?.let { "window.openJob = function(name) { ${it.inject("name")} };" }.orEmpty()
+                val bridge = openJob?.let { "window.openJob = function(name) { ${it.inject("name")} };" }.orEmpty() +
+                    copyImage?.let { "window.copyImage = function(png) { ${it.inject("png")} };" }.orEmpty()
                 val html = Renderer.page(body, style, bridge)
                 if (html != shownHtml) {
                     shownHtml = html
@@ -239,4 +257,10 @@ private class PipelinePreview(private val project: Project, private val file: Vi
     private companion object {
         const val KEY = "gitlab-ci-visualizer"
     }
+}
+
+private class ImageTransferable(private val image: Image) : Transferable {
+    override fun getTransferDataFlavors() = arrayOf(DataFlavor.imageFlavor)
+    override fun isDataFlavorSupported(flavor: DataFlavor) = flavor == DataFlavor.imageFlavor
+    override fun getTransferData(flavor: DataFlavor): Any = if (isDataFlavorSupported(flavor)) image else throw UnsupportedFlavorException(flavor)
 }

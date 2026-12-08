@@ -278,6 +278,7 @@ class RendererTest {
         // the zoom buttons show only a sign, so they carry a name
         assertTrue("""<span class="zoom" role="group" aria-label="Zoom">""" in html)
         assertTrue("""aria-label="Zoom out"""" in html && """aria-label="Zoom in"""" in html && ">Fit</button>" in html)
+        assertTrue("""id="copy" title="Copy the whole pipeline as an image at 100% zoom">Copy image</button>""" in html)
         assertEquals(cards(html).size, Regex("""<section class="detail" """).findAll(html).count())
     }
 

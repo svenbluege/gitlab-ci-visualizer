@@ -281,7 +281,8 @@ object Renderer {
             """<button type="button" data-zoom="-0.1" aria-label="Zoom out" title="Zoom out (-)">−</button>""" +
             """<output id="zoom" aria-label="Zoom level">100%</output>""" +
             """<button type="button" data-zoom="0.1" aria-label="Zoom in" title="Zoom in (+)">+</button>""" +
-            """<button type="button" data-zoom="fit" title="Fit the pipeline to the width of the view (0)">Fit</button></span>"""
+            """<button type="button" data-zoom="fit" title="Fit the pipeline to the width of the view (0)">Fit</button>""" +
+            """<button type="button" id="copy" title="Copy the whole pipeline as an image at 100% zoom">Copy image</button></span>"""
         return """<header class="summary"><ul class="chips" aria-label="Jobs in this simulation">$chips</ul>""" +
             key("needs", "needs") + key("deps", "dependencies") + zoom + "</header>"
     }
@@ -563,6 +564,34 @@ object Renderer {
           button.addEventListener('click', () => zoom(button.dataset.zoom === 'fit' ? 'fit' : +button.dataset.zoom)));
         addEventListener('resize', () => zoom());
         zoom();
+        // Draws a clean copy of the graph at 100% with the page's own styles and icons, as a PNG for the IDE clipboard.
+        const copy = document.getElementById('copy');
+        if (copy && !window.copyImage) copy.hidden = true;
+        else if (copy) copy.addEventListener('click', () => {
+          const clone = svg.cloneNode(true);
+          clone.removeAttribute('class');
+          clone.removeAttribute('style');
+          clone.querySelectorAll('.hl, .selected').forEach(node => node.classList.remove('hl', 'selected'));
+          clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+          const css = document.createElementNS('http://www.w3.org/2000/svg', 'style');
+          css.textContent = document.querySelector('style').textContent;
+          clone.prepend(css, document.querySelector('svg.defs defs').cloneNode(true));
+          const width = svg.width.baseVal.value, height = svg.height.baseVal.value, factor = scale * devicePixelRatio;
+          const image = new Image();
+          image.onload = () => {
+            const canvas = document.createElement('canvas');
+            canvas.width = Math.ceil(width * factor);
+            canvas.height = Math.ceil(height * factor);
+            const context = canvas.getContext('2d');
+            context.fillStyle = getComputedStyle(document.body).backgroundColor;
+            context.fillRect(0, 0, canvas.width, canvas.height);
+            context.drawImage(image, 0, 0, canvas.width, canvas.height);
+            window.copyImage(canvas.toDataURL('image/png'));
+            copy.textContent = 'Copied';
+            setTimeout(() => { copy.textContent = 'Copy image'; }, 1500);
+          };
+          image.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(new XMLSerializer().serializeToString(clone));
+        });
         document.body.classList.toggle('no-open', !window.openJob);
         if (scroller) {
           scroller.addEventListener('click', event => { if (!event.target.closest('.job')) select(null); });
